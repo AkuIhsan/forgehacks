@@ -1,4 +1,5 @@
 import joblib
+import numpy as np
 import pandas as pd
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
@@ -10,21 +11,18 @@ from text_utils import clean
 
 SPAMSHIELD = "SpamShield-Datasets/combined.parquet"
 SMS = "dataset_sms_spam_v1.csv"
+MENDELEY = "Dataset_Pesan_Penipuan_dan_Non_Penipuan.xlsx"
 SCAM_CATEGORIES = {"phishing", "scam", "job_scam", "giveaway", "crypto"}
+SIMILARITY = 0.8  # 1.0 = identical. Lower removes more.
 
 
 def load_spamshield():
     df = pd.read_parquet(SPAMSHIELD)
     df["label"] = df["label"].astype(int)
     df = df[df["language"].isin(["Indonesian", "English"])]
-    # Drop plain advertising so the model learns "scam", not "promo"
     df = df[(df.label == 0) | df["category"].isin(SCAM_CATEGORIES)]
-    print("SpamShield rows by language and label:")
-    print(df.groupby(["language", "label"]).size())
-
     indonesian = df[df.language == "Indonesian"]
     english = df[df.language == "English"]
-    # English is huge, so cap it to stop it drowning out Indonesian
     english = english.sample(min(len(english), 2000), random_state=42)
     return pd.concat([indonesian, english])[["text", "label"]]
 
@@ -32,22 +30,49 @@ def load_spamshield():
 def load_sms():
     df = pd.read_csv(SMS)
     df.columns = [c.strip().lower() for c in df.columns]
-    df["label"] = df["label"].astype(int)
-    df = df[df.label.isin([0, 1])]  # 0 normal, 1 fraud, 2 promo (dropped)
+    df = df[df.label.isin([0, 1])]  # 2 = promo, dropped
     return df.rename(columns={"teks": "text"})[["text", "label"]]
 
 
-def load_public():
-    big, sms = load_spamshield(), load_sms()
-    print("SpamShield:", len(big), "| Indonesian SMS:", len(sms))
-    return pd.concat([big, sms])
+def load_mendeley():
+    df = pd.read_excel(MENDELEY)
+    df["text"] = df["ISI PESAN ASLI"]
+    df["label"] = (df["LABEL"].str.strip().str.lower() == "penipuan").astype(int)
+    return df[["text", "label"]]
 
 
 def prepare(df):
     df = df.dropna(subset=["text", "label"]).copy()
     df["text"] = df["text"].map(clean)
     df["label"] = df["label"].astype(int)
-    return df[df.text != ""].drop_duplicates(subset="text")
+    return df[df.text != ""].drop_duplicates(subset="text").reset_index(drop=True)
+
+
+def drop_near_duplicates(train, test):
+    """Test rows are kept first, so training loses any copy of a test message."""
+    both = pd.concat([test.assign(part="test"), train.assign(part="train")],
+                     ignore_index=True)
+    letters = both.text.str.replace(r"[^a-z ]+", " ", regex=True)
+    letters = letters.str.replace(r"\s+", " ", regex=True).str.strip()
+    X = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5)).fit_transform(letters)
+    similar = (X @ X.T).tocsr()
+    similar.data[similar.data < SIMILARITY] = 0
+    similar.eliminate_zeros()
+
+    removed = np.zeros(len(both), dtype=bool)
+    for i in range(len(both)):
+        if removed[i]:
+            continue
+        for j in similar[i].indices:
+            if j > i:
+                removed[j] = True
+    removed |= (letters == "").to_numpy()
+
+    print("\nNear-duplicates removed:")
+    print(both[removed].part.value_counts())
+    kept = both[~removed]
+    return (kept[kept.part == "train"].drop(columns="part"),
+            kept[kept.part == "test"].drop(columns="part"))
 
 
 def report(name, model, df):
@@ -58,27 +83,30 @@ def report(name, model, df):
                                 digits=3, zero_division=0))
     print("Confusion matrix [rows=true, cols=predicted]:")
     print(confusion_matrix(df.label, pred, labels=[0, 1]))
-    
-    for text, true, guess in zip(df.text, df.label, pred):
-        if true != guess and len(df) < 500:
-            print(f"WRONG (true={true}, guess={guess}): {text}")
+    if len(df) < 500:
+        for text, true, guess in zip(df.text, df.label, pred):
+            if true != guess:
+                print(f"WRONG (true={true}, guess={guess}): {text}")
 
 
 def main():
     own = pd.read_csv("own_messages.csv")
-    own_train = prepare(own[own.split == "train"])
-    own_test = prepare(own[own.split == "test"])
+    extra = pd.read_csv("extra_messages.csv").assign(split="test")  # test only
 
-    public = prepare(load_public())
-    public = public[~public.text.isin(own_test.text)]
-    print(public.label.value_counts())
+    own_train = prepare(own[own.split == "train"]).assign(weight=10.0)
+    test = prepare(pd.concat([own[own.split == "test"], extra]))
+    public = prepare(pd.concat([load_spamshield(), load_sms(), load_mendeley()]))
+    public = public.assign(weight=1.0)
+
+    # own_train goes first, so it wins over a similar public row
+    train = pd.concat([own_train[["text", "label", "weight"]],
+                       public[["text", "label", "weight"]]])
+    train, test = drop_near_duplicates(train, test[["text", "label"]])
+    train["weight"] = train["weight"].astype(float)
 
     pub_train, pub_test = train_test_split(
-        public, test_size=0.2, stratify=public.label, random_state=42)
-
-    train = pd.concat([pub_train, own_train[["text", "label"]]])
-    # Our few local examples count more than generic ones
-    weights = [1.0] * len(pub_train) + [10.0] * len(own_train)
+        train, test_size=0.2, stratify=train.label, random_state=42)
+    print("\nTraining rows:\n", pub_train.label.value_counts())
 
     model = Pipeline([
         ("tfidf", make_union(
@@ -90,10 +118,11 @@ def main():
         ("clf", LogisticRegression(max_iter=2000, C=4,
                                    class_weight="balanced")),
     ])
-    model.fit(train.text, train.label, clf__sample_weight=weights)
+    model.fit(pub_train.text, pub_train.label,
+              clf__sample_weight=pub_train.weight)
 
     report("PUBLIC TEST", model, pub_test)
-    report("OUR APK-LURE TEST", model, own_test)
+    report("OUR APK-LURE TEST", model, test)
 
     joblib.dump(model, "message_model.joblib")
     print("\nSaved message_model.joblib")
