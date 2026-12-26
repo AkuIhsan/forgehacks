@@ -3,8 +3,12 @@ import sys
 import joblib
 
 from .text_utils import clean
+from pathlib import Path
 
-model = joblib.load("message_model.joblib")
+BASE_DIR = Path(__file__).resolve().parent
+MODEL_PATH = BASE_DIR / "message_model.joblib"
+
+model = joblib.load(MODEL_PATH)
 
 
 def check_message(text):
@@ -14,5 +18,3 @@ def check_message(text):
     return {"scam_score": round(score, 3), "risk_level": level}
 
 
-if __name__ == "__main__":
-    print(check_message(" ".join(sys.argv[1:])))
