@@ -2,7 +2,7 @@ import sys
 
 import joblib
 
-from text_utils import clean
+from .text_utils import clean
 
 model = joblib.load("message_model.joblib")
 
