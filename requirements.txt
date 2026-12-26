@@ -22,3 +22,6 @@ shap
 # Data Visualization
 matplotlib
 seaborn
+
+# Backend
+Flask
