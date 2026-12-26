@@ -3,7 +3,7 @@ from androguard.core.apk import APK
 from pathlib import Path
 import joblib
 
-from preprocessing import preprocess_permissions
+from .preprocessing import preprocess_permissions
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 MODEL_PATH = BASE_DIR / "models" / "xgboost_apk_model.pkl"
