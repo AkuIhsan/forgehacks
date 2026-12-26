@@ -16,5 +16,3 @@ def check_message(text):
     score = float(model.predict_proba([clean(text)])[0][1])
     level = "high" if score >= 0.75 else "medium" if score >= 0.4 else "low"
     return {"scam_score": round(score, 3), "risk_level": level}
-
-
